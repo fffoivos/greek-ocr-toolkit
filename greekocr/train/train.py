@@ -46,7 +46,10 @@ if __package__:
 else:
     from greekocr.train.mix import MixError, validate, load_rows, assemble, provenance
 
-ARCH_CHOICES = ("compact", "a32", "b_a64", "svtrv2", "svtrv2_small")
+ARCH_CHOICES = (
+    "compact", "a32", "b_a64", "svtrv2", "svtrv2_small",
+    "t18_v", "t18_b1", "t18_b2", "t18_b3", "t18_a3", "t18_c2", "t18_c1", "t18_c3", "t18_r2_d0", "t18_custom",
+)
 HEAD_CHOICES = ("nfd", "precomposed", "two")
 
 
@@ -184,6 +187,213 @@ def set_seeds(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
+def deterministic_setup(seed):
+    """The released segment policy, also used by long training."""
+    _runtime()
+    set_seeds(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    torch.use_deterministic_algorithms(True)
+
+
+def canonical_gpu_uuid(value):
+    """Map Torch's typed CUuuid/bare text and NVML's GPU-prefixed text alike."""
+    from uuid import UUID
+    text=str(value).strip();raw=getattr(value,'bytes',None)
+    if raw is not None:
+        try:return 'GPU-'+str(UUID(bytes=bytes(raw)))
+        except (ValueError,TypeError):pass
+    try:return 'GPU-'+str(UUID(text.removeprefix('GPU-').removeprefix('gpu-')))
+    except ValueError:return text # preserve legacy symbolic identities; driver lookup still must match
+
+
+def runtime_identity(device='cpu'):
+    _runtime()
+    import platform
+    import PIL
+    device=torch.device(device)
+    gpu=None
+    if device.type=='cuda':
+        import subprocess
+        props=torch.cuda.get_device_properties(device)
+        uuid=canonical_gpu_uuid(getattr(props,'uuid',''))
+        drivers=subprocess.check_output(['nvidia-smi','--query-gpu=uuid,driver_version',
+            '--format=csv,noheader'],text=True,timeout=10)
+        driver={canonical_gpu_uuid(key):version.strip() for key,version in
+                (line.split(',',1) for line in drivers.splitlines())}.get(uuid)
+        if not uuid or not driver:raise ValueError('CUDA GPU UUID/driver identity unavailable')
+        gpu=dict(uuid=uuid,driver=driver,name=props.name,total_memory=props.total_memory,
+                 capability=list(torch.cuda.get_device_capability(device)))
+    return dict(python=sys.version, platform=platform.platform(), torch=str(torch.__version__),
+                numpy=np.__version__, pillow=PIL.__version__, cuda=torch.version.cuda,
+                cudnn=torch.backends.cudnn.version(),
+                deterministic=torch.are_deterministic_algorithms_enabled(),
+                deterministic_warn_only=torch.is_deterministic_algorithms_warn_only_enabled(),
+                cudnn_deterministic=torch.backends.cudnn.deterministic,
+                cudnn_benchmark=torch.backends.cudnn.benchmark,
+                cudnn_tf32=torch.backends.cudnn.allow_tf32,
+                matmul_tf32=torch.backends.cuda.matmul.allow_tf32,
+                matmul_precision=torch.get_float32_matmul_precision(),
+                cublas_workspace=os.environ.get('CUBLAS_WORKSPACE_CONFIG'),
+                threads=torch.get_num_threads(), interop_threads=torch.get_num_interop_threads(),
+                gpu=gpu,autocast_dtype=str(amp_dtype_for(device)),ctc_dtype='torch.float32',ctc_device='cpu')
+
+
+def rng_state():
+    _runtime()
+    return dict(torch=torch.get_rng_state(), numpy=np.random.get_state(), python=random.getstate(),
+                cuda=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None)
+
+
+def restore_rng(state):
+    _runtime()
+    torch.set_rng_state(state['torch'].cpu())
+    np.random.set_state(state['numpy']); random.setstate(state['python'])
+    if state['cuda'] is not None:
+        torch.cuda.set_rng_state_all(state['cuda'])
+
+
+def atomic_torch_save(path, state):
+    _runtime()
+    path=Path(path); candidate=path.with_suffix(path.suffix+'.tmp')
+    with candidate.open('wb') as stream:
+        torch.save(state,stream);stream.flush();os.fsync(stream.fileno())
+    candidate.replace(path)
+
+
+def _min_ctc_frames(seq) -> int:
+    if not seq:
+        return 0
+    repeats = sum(1 for a, b in zip(seq, seq[1:]) if a == b)
+    return len(seq) + repeats
+
+
+def training_loss(model, batch, device, loss_device, amp_dtype, ctc, health,
+                  *, head='nfd', codec=None, arm_prec_index=None, arm_th=None, performance=None, aux_metrics=None):
+    """One maintained forward/loss path, including segment CPU CTC, C3 Base-InterCTC, and health."""
+    from greekocr.train.heads import nfd_ids_to_base_marks, nfd_ids_to_precomposed_ids, two_head_loss
+    from greekocr.train.model import TrainWithAux
+    from contextlib import nullcontext
+    region=performance.region if performance else lambda *a,**k:nullcontext()
+    with region('transfer',gpu=True):
+        x=batch['images'].to(device,non_blocking=batch.get('non_blocking',False))
+        if batch.get('channels_last'):x=x.contiguous(memory_format=torch.channels_last)
+        in_lens=batch['input_lengths'].to(loss_device)
+    is_aux = isinstance(model, TrainWithAux)
+    with region('forward',gpu=True), autocast_ctx(device,amp_dtype):
+        if is_aux:
+            out, aux_lp, coarse_lens = model.forward_with_aux(x, in_lens)
+        else:
+            out=masked_forward(model,x,in_lens)
+    if head=='two':
+        base_lp,marks_lg=out
+        base_t,marks_t=[],[]
+        for lab in batch['labels']:
+            b_ids,m=nfd_ids_to_base_marks(list(lab),arm_th)
+            base_t.append(b_ids);marks_t.append(m)
+        return two_head_loss(base_lp.float().to(loss_device),marks_lg.float().to(loss_device),base_t,marks_t,in_lens)
+    with region('loss_transfer',gpu=True):
+        lp=out.float().transpose(0,1)
+        if loss_device!=device:lp=lp.to(loss_device)
+    if head=='precomposed':
+        seqs=[nfd_ids_to_precomposed_ids(list(lab),codec,arm_prec_index) for lab in batch['labels']]
+        targets=torch.tensor([i for seq in seqs for i in seq],dtype=torch.long).to(loss_device)
+        tgt_lens=torch.tensor([len(seq) for seq in seqs],dtype=torch.long).to(loss_device)
+    else:
+        targets=batch['targets'].to(loss_device);tgt_lens=batch['target_lengths'].to(loss_device)
+        with region('health'):
+            health.update_batch(batch['targets'].tolist(),batch['target_lengths'].tolist(),batch['input_lengths'].tolist())
+            if health.batches%200==0:health.check_abort()
+    with region('ctc_loss',gpu=loss_device.type=='cuda'):
+        main_loss = ctc(lp,targets,in_lens,tgt_lens)
+    if not is_aux:
+        return main_loss
+    if arm_th is None:
+        raise ValueError("TrainWithAux requires arm_th (TwoHeadCodec)")
+    coarse_cpu = coarse_lens.detach().cpu().tolist()
+    feas_idx = []
+    feas_targets = []
+    feas_lens = []
+    for k, lab in enumerate(batch['labels']):
+        b_ids, _ = nfd_ids_to_base_marks(list(lab), arm_th)
+        if b_ids and _min_ctc_frames(b_ids) <= int(coarse_cpu[k]):
+            feas_idx.append(k)
+            feas_targets.extend(b_ids)
+            feas_lens.append(len(b_ids))
+    feas_frac = len(feas_idx) / max(1, len(batch['labels']))
+    if aux_metrics is not None:
+        aux_metrics['aux_feasible_frac'] = feas_frac
+        aux_metrics['aux_feasible_lines'] = len(feas_idx)
+    if not feas_idx:
+        return main_loss
+    idx_t = torch.tensor(feas_idx, dtype=torch.long, device=aux_lp.device)
+    aux_lp_f = aux_lp.index_select(0, idx_t).float().transpose(0, 1)
+    if loss_device != aux_lp.device:
+        aux_lp_f = aux_lp_f.to(loss_device)
+    coarse_f = coarse_lens.to(loss_device).index_select(0, idx_t.to(loss_device))
+    base_t = torch.tensor(feas_targets, dtype=torch.long, device=loss_device)
+    base_lens = torch.tensor(feas_lens, dtype=torch.long, device=loss_device)
+    with region('aux_ctc_loss',gpu=loss_device.type=='cuda'):
+        aux_loss = ctc(aux_lp_f, base_t, coarse_f, base_lens)
+    if aux_metrics is not None:
+        aux_metrics['aux_ctc_loss'] = float(aux_loss.detach())
+        aux_metrics['main_ctc_loss'] = float(main_loss.detach())
+    return main_loss + model.aux_weight * aux_loss
+
+
+def optimizer_update(model,opt,sched,clip,*,advance=True,performance=None):
+    """Refuse nonfinite backward before touching weights, moments or schedule."""
+    used_lr=opt.param_groups[0]['lr']
+    from contextlib import nullcontext
+    region=performance.region if performance else lambda *a,**k:nullcontext()
+    with region('gradient_norm',gpu=True):
+        grad=torch.nn.utils.clip_grad_norm_(model.parameters(),clip,error_if_nonfinite=True)
+    with region('optimiser',gpu=True):
+        opt.step()
+    if advance:sched.step()
+    opt.zero_grad(set_to_none=True)
+    return dict(lr=used_lr,next_lr=opt.param_groups[0]['lr'],grad_norm=float(grad))
+
+
+def batch_updates(model,iterator,opt,sched,ctc,health,device,loss_device,amp_dtype,
+                  *,start_step=0,total_steps=None,cursor=0,accum=1,clip=GRAD_CLIP,
+                  strict=False,loss_guard=None,**head_args):
+    """The maintained batch loop. Yield after an update; consumers own publication.
+
+    Accumulation and the trailing partial group retain the historical scaling.
+    No epoch loss history is retained here; the legacy consumer owns its CSV list.
+    """
+    from contextlib import nullcontext
+    performance=head_args.pop('performance',None)
+    region=performance.region if performance else lambda *a,**k:nullcontext()
+    pending=0;step=start_step;opt.zero_grad(set_to_none=True)
+    source=iter(iterator);number=cursor-1
+    while True:
+        with region('next_batch'):
+            try:batch=next(source)
+            except StopIteration:break
+        number+=1
+        loss=training_loss(model,batch,device,loss_device,amp_dtype,ctc,health,performance=performance,**head_args)
+        if not torch.isfinite(loss):
+            health.note_nan_batch()
+            if strict:raise MixError('nonfinite training loss; retained checkpoint requires inspection')
+            opt.zero_grad(set_to_none=True);pending=0
+            yield dict(number=number,skipped=True,step=step)
+            continue
+        if loss_guard:loss_guard(float(loss.detach()),step+1)
+        with region('backward',gpu=True):
+            (loss/accum).backward()
+        pending+=1
+        update={}
+        if pending==accum:
+            update=optimizer_update(model,opt,sched,clip,advance=total_steps is None or step<total_steps,performance=performance)
+            pending=0;step+=1
+        yield dict(number=number,skipped=False,step=step,loss=float(loss.detach()),**update)
+    if pending:
+        update=optimizer_update(model,opt,sched,clip,advance=total_steps is None or step<total_steps,performance=performance)
+        yield dict(number=None,skipped=False,step=step+1,loss=None,**update)
+
+
 def sha256_file(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -241,12 +451,11 @@ def _selftest_arch(arch: str, n_classes: int = 101) -> None:
     model, _ = build_model(n_classes=n_classes, arch=arch)  # prints param count
     model.to(torch.device("cpu"))
 
-    # forward shapes, incl. widths that are NOT multiples of 4 (T = ceil(W/4) contract);
-    # checked in BOTH modes (svtrv2's vendored decoder branches on train/eval — the
-    # wrapper must return log-probs either way).
+    from greekocr.train.model import model_output_stride
+    stride = model_output_stride(model)
     for w in (64, 130, 250, 384):
         x = torch.rand(2, 1, 48, w) * 2 - 1  # normalized input domain [-1, 1)
-        t = ceil_div(w, 4)
+        t = ceil_div(w, stride)
         for mode in ("train", "eval"):
             model.train(mode == "train")
             if mode == "train":
@@ -259,7 +468,7 @@ def _selftest_arch(arch: str, n_classes: int = 101) -> None:
             lse = torch.logsumexp(out, dim=-1)
             assert torch.allclose(lse, torch.zeros_like(lse), atol=1e-4), \
                 f"{arch} W={w} {mode}: output is not log_softmax"
-    print(f"[selftest] {arch}: forward OK — T == ceil(W/4) for W in (64, 130, 250, 384), "
+    print(f"[selftest] {arch}: forward OK — T == ceil(W/{stride}) for W in (64, 130, 250, 384), "
           "log_softmax holds in train+eval")
 
     # backward through fp32 CTC (blank=0, zero_infinity=True) + one optimizer step
@@ -853,11 +1062,8 @@ def train(args: argparse.Namespace) -> int:
         candidate.write_text(json.dumps(receipt, indent=2, ensure_ascii=False) + "\n")
         candidate.replace(path)
 
-    set_seeds(args.seed)
-    if args.segment:
-        torch.backends.cudnn.deterministic=True
-        torch.backends.cudnn.benchmark=False
-        torch.use_deterministic_algorithms(True)
+    if args.segment:deterministic_setup(args.seed)
+    else:set_seeds(args.seed)
     if args.device is None:
         args.device = "cuda" if torch.cuda.is_available() else (
             "mps" if torch.backends.mps.is_available() else "cpu")
@@ -874,19 +1080,24 @@ def train(args: argparse.Namespace) -> int:
     # the model and optimizer stay on the requested device. No label/pad changes.
     loss_device = torch.device("cpu") if device.type == "mps" or args.segment else device
     print(f"[setup] codec={codec.version} device={device.type} data_seed={mix['seed']}")
+    if args.arch == "t18_c3":
+        raise ValueError("t18_c3 (Base-InterCTC) requires greekocr.train.retrain, not the legacy train.py CLI")
+    model = build_arm(args.head, args.arch, codec, width_mult=args.width_mult)  # prints param count
+    from greekocr.train.model import model_output_stride
+    out_stride = model_output_stride(model)
     train_loader, train_sampler = make_loader(train_ds, args.bs, seed=mix['seed'], shuffle=True,
                                               num_workers=args.workers, pin_memory=args.pin_memory,
-                                              pack_bucket_tails=args.pack_bucket_tails)
-    val_loader, _ = make_loader(val_ds, args.bs, shuffle=False)  # eval: in-process (reproducible order)
+                                              pack_bucket_tails=args.pack_bucket_tails,
+                                              output_stride=out_stride)
+    val_loader, _ = make_loader(val_ds, args.bs, shuffle=False, output_stride=out_stride)
     transfer_loader = None
     if transfer_ds is not None and not args.transfer_final_only:
-        transfer_loader, _ = make_loader(transfer_ds, args.bs, shuffle=False)
+        transfer_loader, _ = make_loader(transfer_ds, args.bs, shuffle=False, output_stride=out_stride)
     select_metric = "transfer_cer" if transfer_loader is not None and args.selection_metric == 'auto' else "val_cer"
     print(f"[setup] train={len(train_ds)} rows, val={len(val_ds)} rows"
           + (f", transfer-dev={len(transfer_ds)} rows" if transfer_ds is not None else ""))
     print(f"[setup] model-select/early-stop on {select_metric} (patience {PATIENCE})")
 
-    model = build_arm(args.head, args.arch, codec, width_mult=args.width_mult)  # prints param count
     init_from = (initialize_weights(model, args.init_from, arch=args.arch, head=args.head,
                                     codec=codec) if args.init_from else None)
     model.to(device)
@@ -954,12 +1165,7 @@ def train(args: argparse.Namespace) -> int:
             "global_step": global_step,
             "best": best,
             "bad_epochs": bad_epochs,
-            "rng": {
-                "torch": torch.get_rng_state(),
-                "numpy": np.random.get_state(),
-                "python": random.getstate(),
-                "cuda": (torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None),
-            },
+            "rng": rng_state(),
         }
         checkpoint['state_sha256'] = checkpoint_state_sha256(checkpoint)
         receipt['epochs'][str(epoch)]['state_sha256'] = checkpoint['state_sha256']
@@ -1088,7 +1294,8 @@ def train(args: argparse.Namespace) -> int:
             train_loader, train_sampler = make_loader(
                 train_ds, args.bs, seed=mix['seed'], shuffle=True,
                 num_workers=args.workers, pin_memory=args.pin_memory,
-                pack_bucket_tails=args.pack_bucket_tails)
+                pack_bucket_tails=args.pack_bucket_tails,
+                output_stride=out_stride)
         train_sampler.set_epoch(epoch)
         epoch_report = training_provenance(args, mix, {epoch: {'train': train_ds.rows, 'val': val_ds.rows}})
         add_epoch_provenance(receipt, epoch_report)
@@ -1104,73 +1311,22 @@ def train(args: argparse.Namespace) -> int:
         if segment and segment.saved and epoch==segment.saved['epoch'] and cursor:
             if segment.saved['batch_plan_sha256']!=batch_plan_sha or cursor>len(batch_plan):
                 raise MixError('S1 segment draw plan mismatch')
-        pending = 0
-        opt.zero_grad(set_to_none=True)
-
-        def opt_step():
-            nonlocal pending, global_step
-            torch.nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP)
-            opt.step()
-            if global_step < total_opt_steps:  # guard: never step the schedule past its horizon
-                sched.step()
-            opt.zero_grad(set_to_none=True)
-            pending = 0
-            global_step += 1
-
         # Mid-epoch RNG includes the iterator base-seed; boundary RNG precedes it.
         iterator=segment.iterator(train_loader,epoch,cursor) if segment else iter(train_loader)
-        for batch_number,batch in enumerate(iterator,start=cursor):
-            x = batch["images"].to(device)
-            in_lens = batch["input_lengths"].to(loss_device)
-            with autocast_ctx(device, amp_dtype):
-                # WP-A: mask each strip's own right-pad frames (only for mask-aware arches; the vendored
-                # svtrv2 forward takes x only -> masked_forward falls back to model(x)).
-                out = masked_forward(model, x, in_lens)
-            if args.head == "two":  # arm C: base CTC + marks BCE, ALL fp32 (06 §6.4 / S15e(a,d))
-                base_lp, marks_lg = out
-                base_lp = base_lp.float().to(loss_device)
-                marks_lg = marks_lg.float().to(loss_device)
-                base_t, marks_t = [], []
-                for lab in batch["labels"]:
-                    b_ids, m = nfd_ids_to_base_marks(list(lab), arm_th)
-                    base_t.append(b_ids)
-                    marks_t.append(m)
-                loss = two_head_loss(base_lp, marks_lg, base_t, marks_t, in_lens)
-            else:  # arm B (nfd) or arm A (precomposed): one CTC head, fp32, shape (T, B, C)
-                lp = out.float().transpose(0, 1)
-                if loss_device != device:
-                    lp = lp.to(loss_device)
-                if args.head == "precomposed":  # transcode NFD labels -> NFC precomposed ids
-                    seqs = [nfd_ids_to_precomposed_ids(list(lab), codec, arm_prec_index)
-                            for lab in batch["labels"]]
-                    targets = torch.tensor([i for s in seqs for i in s], dtype=torch.long).to(loss_device)
-                    tgt_lens = torch.tensor([len(s) for s in seqs], dtype=torch.long).to(loss_device)
-                else:  # nfd
-                    targets = batch["targets"].to(loss_device)
-                    tgt_lens = batch["target_lengths"].to(loss_device)
-                    # WP-A iii: screen the nfd CTC targets for feasibility (T>=U+R) before the loss —
-                    # the deployable + S19-BKO Arm 0 + future-run head. (precomposed/two arms retired.)
-                    ctc_health.update_batch(batch["targets"].tolist(),
-                                            batch["target_lengths"].tolist(),
-                                            batch["input_lengths"].tolist())
-                    if ctc_health.batches % 200 == 0:  # WP-A cert F7: abort mid-epoch, not only at epoch end
-                        ctc_health.check_abort()
-                loss = ctc(lp, targets, in_lens, tgt_lens)
-            if not torch.isfinite(loss):
-                if segment:raise MixError('S1 segment nonfinite loss; retained checkpoint requires inspection')
-                skipped += 1  # rare with zero_infinity; drop the whole accumulation group
-                ctc_health.note_nan_batch()
-                opt.zero_grad(set_to_none=True)
-                pending = 0
+        for event in batch_updates(model,iterator,opt,sched,ctc,ctc_health,device,loss_device,amp_dtype,
+                start_step=global_step,total_steps=total_opt_steps,cursor=cursor,accum=args.accum,
+                strict=bool(segment),head=args.head,codec=codec,arm_prec_index=arm_prec_index,arm_th=arm_th):
+            global_step=event['step']
+            if event['number'] is None:continue  # trailing partial accumulation group
+            batch_number=event['number']
+            if event['skipped']:
+                skipped+=1
                 continue
-            (loss / args.accum).backward()
-            losses.append(loss.item())
-            pending += 1
-            if pending == args.accum:
-                opt_step()
+            loss_value=event['loss']
+            losses.append(loss_value)
             if timing:timing.update(global_step)
             if segment:
-                segment.note(epoch,batch_number+1,batch_plan[batch_number],train_ds.rows,loss.item(),global_step)
+                segment.note(epoch,batch_number+1,batch_plan[batch_number],train_ds.rows,loss_value,global_step)
                 stopping=segment.stop(global_step)
                 if stopping or global_step-segment.last_save>=100 or segment.full_due(global_step):
                     checkpoint_tick = time.perf_counter()
@@ -1193,9 +1349,6 @@ def train(args: argparse.Namespace) -> int:
                     csv_f.close();segment.close()
                     print('[segment] durable checkpoint; planned yield exit 75',flush=True)
                     return 75
-        if pending:  # flush a trailing partial accumulation group
-            opt_step()
-
         train_loss = float(np.mean(losses)) if losses else float("nan")
         if skipped:
             print(f"[warn] epoch {epoch}: skipped {skipped} non-finite-loss batches")
@@ -1256,6 +1409,278 @@ def train(args: argparse.Namespace) -> int:
     print(f"[done] best {select_metric}={best['metric']:.6f} @ epoch {best['epoch']} | "
           f"artifacts: {args.out_dir}/best.pt, last.pt, train_log.csv, checkpoint_meta.json")
     return 0
+
+
+def evaluate_pools(model,store,pools,codec,cfg):
+    """The shared evaluator/scorer, single forward per batch, RNG-neutral opt-in."""
+    from .eval_cer import evaluate
+    from .longdata import DrawDataset,loader
+    saved=rng_state();mode=model.training;tick=time.perf_counter()
+    rows=[dict(r,_component=0,_pool_index=i) for name in pools for i,r in enumerate(store.pools.get(name,[]))]
+    if not rows:raise ValueError('empty evaluation panels: '+str(pools))
+    ds=DrawDataset(rows,store,bounded=cfg.bounded_loader)
+    batches,_=loader(ds,cfg.bs,shuffle=False,pack=False)
+    device=torch.device(cfg.device)
+    try:
+        result=evaluate(model,batches,codec,device,amp_dtype=amp_dtype_for(device),loss_device=torch.device('cpu'))
+        return dict(result,characters=result['ref_len'],rows=result['n_lines'],seconds=time.perf_counter()-tick,pools=list(pools))
+    finally:
+        model.train(mode)
+        if cfg.eval_every_steps or cfg.pooled_dev:restore_rng(saved)
+
+
+def train_longrun(store_path,config,out,*,codec_path=None,resume=None,branch=None,stop_after=None,
+        model_factory=None,evaluator=None,publication_hook=None):
+    """Execute only when explicitly invoked. stop_after is a CPU-test interruption."""
+    from .longrun import (Config, SteadySchedule, BatchSuffix, RECIPE_SHA, DEV, TEST,
+        rows_for_epoch, draw_digest, atomic_json, save, read_checkpoint, evaluate)
+    from .longdata import PoolStore, DrawDataset, FreshEpochs, loader, sha, canonical
+    from .augment import Strengths
+    from .data import collate_strips
+    from .model import configure_drop_path
+    from dataclasses import asdict
+    import signal
+    import shutil
+    legacy=sys.modules[__name__]
+    cfg=(config if isinstance(config,Config) else Config(**config)).validate()
+    evaluator=evaluator or evaluate
+    if resume and branch:raise ValueError('resume and branch are exclusive')
+    out=Path(out).resolve()
+    parent=read_checkpoint(branch or resume) if (branch or resume) else None
+    if branch:
+        source=Path(branch).resolve()
+        if out.is_relative_to(source.parent) or source.parent.is_relative_to(out):raise ValueError('branch output overlaps parent')
+        if cfg.schedule!='steady' or parent.get('branch'):raise ValueError('finish only branches from steady trunk')
+    # Validate immutable run identity before any output writes.
+    codec_path=Path(codec_path or Path(__file__).parent/'codec/v2.1.json')
+    legacy._runtime()
+    codec=load_codec(str(codec_path))
+    deterministic_setup(cfg.seed)
+    store=PoolStore(store_path,cache_bytes=cfg.cache_bytes if cfg.bounded_loader else 0)
+    input_receipts={}
+    if cfg.reconstruction_receipt:
+        from .public_inputs import require_reconstruction
+        input_receipts['reconstruction']=require_reconstruction(cfg.reconstruction_receipt,store_path,codec_path)
+    if cfg.removal_receipt:
+        from .longdata import apply_removal_receipt
+        input_receipts['B']=apply_removal_receipt(store,cfg.removal_receipt,cfg.suspect_policy)
+    elif cfg.suspect_policy=='remove':raise ValueError('remove requires B receipt')
+    if cfg.draw_policy=='filtered-pass':
+        from dataclasses import replace
+        cfg=replace(cfg,epoch_rows=2*sum(len(store.pools.get(n,[])) for n in ('non_parliament','parliament')))
+    if cfg.accepted_generator:
+        accepted=json.loads(Path(cfg.accepted_generator).read_text())
+        catalog=json.loads(Path(cfg.fresh_manifest).read_text())
+        fields=('binary_sha256','source_sha256','input_sha256','assets_sha256','recipe_sha256')
+        if accepted.get('qualified') is not True or any(not accepted.get(k) or accepted[k]!=catalog.get(k) for k in fields):
+            raise ValueError('accepted generator identity mismatch')
+        input_receipts['generator']=dict(receipt_sha256=sha(cfg.accepted_generator),**accepted)
+    binding_config=asdict(cfg)
+    if cfg.schedule=='steady':binding_config.pop('epochs')  # operational cap only
+    binding=dict(runtime=runtime_identity(cfg.device),input_receipts=input_receipts,config=binding_config,store_sha256=sha(store_path),codec_sha256=sha(codec_path),
+                 population=dict(pool_counts={k:len(v) for k,v in store.pools.items()},
+                                 epoch_rows=cfg.epoch_rows,fresh_quota=cfg.epoch_rows//2 if cfg.fresh_manifest else 0),
+                 code_sha256={name:sha(Path(__file__).with_name(name)) for name in (
+                    'train.py','longrun.py','s1_segment.py','eval_cer.py','ctc_health.py','longdata.py',
+                    'augment.py','scan_augment.py','model.py','data.py','mix.py','cer.py','heads.py','public_inputs.py','fresh_synthetic.py','qualification.py')})
+    if cfg.augmentation_mix:
+        import cv2
+        binding['runtime']['opencv']=cv2.__version__
+        binding['runtime']['opencv_build_sha256']=hashlib.sha256(cv2.getBuildInformation().encode()).hexdigest()
+    if cfg.fresh_manifest:
+        spec=json.loads(Path(cfg.fresh_manifest).read_text())
+        binding['fresh_generator_sha256']=canonical({k:v for k,v in spec.items() if k!='epochs'})
+    from .qualification import require_cuda,require_memory
+    if cfg.cuda_qualification_receipt:
+        input_receipts['cuda_qualification_sha256']=require_cuda(cfg.cuda_qualification_receipt,binding)
+    if cfg.memory_qualification_receipt:
+        input_receipts['memory_qualification_sha256']=require_memory(cfg.memory_qualification_receipt,binding)
+    if parent and parent['binding']!=binding:raise ValueError('resume/branch input, configuration or code mismatch')
+    if parent:
+        steps=math.ceil(cfg.epoch_rows/cfg.bs)
+        if (type(parent['global_step']) is not int or type(parent['epoch']) is not int
+            or type(parent['cursor']) is not int or parent['epoch']<1 or not 0<=parent['cursor']<=steps
+            or parent['global_step']!=(parent['epoch']-1)*steps+parent['cursor']):
+            raise ValueError('checkpoint training cursor mismatch')
+        progress=parent['global_step']-(parent['branch']['parent_step'] if parent.get('branch') else 0)
+        if parent['sched']['last_epoch']!=progress:raise ValueError('checkpoint scheduler progress mismatch')
+    if out.exists() and not resume and any(out.iterdir()):raise ValueError('new output directory must be empty')
+    fresh=FreshEpochs(cfg.fresh_manifest,cfg.epoch_rows//2,RECIPE_SHA) if cfg.fresh_manifest else None
+    if parent and fresh:
+        for epoch_key,value in parent['epoch_draws'].items():
+            entry=value.get('fresh')
+            if entry is not None and fresh.spec['epochs'].get(epoch_key)!=entry:raise ValueError('consumed fresh epoch receipt changed: '+epoch_key)
+    model=(model_factory(codec) if model_factory else build_arm('nfd','compact',codec,width_mult=cfg.width_mult))
+    configure_drop_path(model,cfg.drop_path)
+    if cfg.bounded_loader:
+        for module in model.modules():
+            if hasattr(module,'_pe_cache'):module.cache_limit=cfg.model_cache_entries
+    model.to(cfg.device)
+    opt=torch.optim.AdamW(legacy.no_decay_param_groups(model,cfg.wd),lr=cfg.lr,betas=(cfg.beta1,.999))
+    total=cfg.epochs*math.ceil(cfg.epoch_rows/cfg.bs)
+    branch_info=(dict(parent_sha256=sha(branch),parent_step=parent['global_step'],
+                      steps=cfg.finish_steps,start_lr=parent['opt']['param_groups'][0]['lr']) if branch else
+                 parent.get('branch') if parent else None)
+    if branch_info:
+        sched=SteadySchedule(opt,cfg.steady_lr,cfg.warmup_steps,decay_steps=cfg.finish_steps,
+                             start_lr=branch_info['start_lr'],floor=cfg.finish_floor)
+    elif cfg.schedule=='steady':sched=SteadySchedule(opt,cfg.steady_lr,cfg.warmup_steps)
+    else:sched=torch.optim.lr_scheduler.OneCycleLR(opt,max_lr=cfg.lr,total_steps=total,pct_start=.075,cycle_momentum=False)
+    state=dict(schema='C1-state-v1',binding=binding,arch='compact',head='nfd',codec_version=codec.version,
+               codec_sha256=sha(codec_path),n_classes=codec.n_classes,width_mult=cfg.width_mult,seed=cfg.seed,
+               epoch=1,cursor=0,global_step=0,
+               branch=branch_info,best=None,draw_chain='0'*64,evaluations={},epoch_draws={})
+    if parent:
+        model.load_state_dict(parent['model'],strict=True);opt.load_state_dict(copy.deepcopy(parent['opt']))
+        if not branch:sched.load_state_dict(copy.deepcopy(parent['sched']))
+        else:sched._apply()  # fresh decay, moments and batch position retained
+        for key in ('epoch','cursor','global_step','draw_chain','epoch_draws'):
+            state[key]=copy.deepcopy(parent[key])
+        if not branch:
+            state['best']=parent['best'];state['evaluations']=copy.deepcopy(parent['evaluations'])
+            if parent.get('best_artifact'):state['best_artifact']=copy.deepcopy(parent['best_artifact'])
+        restore_rng(parent['rng'])
+    target=branch_info['parent_step']+cfg.finish_steps if branch_info else total
+    out.mkdir(parents=True,exist_ok=True)
+    if resume and (out/'updates.jsonl').exists():
+        # A crash may leave uncommitted log records after the durable model.
+        position=parent.get('log_bytes',0)
+        if (out/'updates.jsonl').stat().st_size<position:raise ValueError('resume update log is truncated')
+        with (out/'updates.jsonl').open('r+b') as stream:stream.truncate(position)
+    health=CtcHealth()
+    if parent and 'health' in parent:health.__dict__.update(copy.deepcopy(parent['health']))
+    stop_requested=[False]
+    previous=signal.signal(signal.SIGTERM,lambda *_:stop_requested.__setitem__(0,True))
+    def checkpoint(path):
+        return save(path,dict(state,model=model.state_dict(),opt=opt.state_dict(),sched=sched.state_dict(),rng=rng_state(),
+            health={**health.__dict__,'rare_ids':sorted(health.rare_ids)},log_bytes=(out/'updates.jsonl').stat().st_size if (out/'updates.jsonl').exists() else 0))
+    def reconcile(committed):
+        # Only the durable checkpoint declares publications. Repair even on final resume.
+        pending=committed.get('pending_epoch')
+        if pending is not None and cfg.archive_epochs:
+            path=out/('epoch-%04d.pt'%pending)
+            if path.exists():
+                if read_checkpoint(path)['state_sha256']!=committed['state_sha256']:
+                    raise ValueError('immutable epoch checkpoint mismatch')
+            else:save(path,committed)
+        for key,result in committed['evaluations'].items():
+            atomic_json(out/('dev-%09d.json'%int(key)),result)
+        for path in out.glob('dev-*.json'):
+            if str(int(path.stem[4:])) not in committed['evaluations']:path.unlink()
+        best=committed.get('best_artifact')
+        if best:
+            source=out/best['file']
+            if sha(source)!=best['sha256']:raise ValueError('committed best artifact mismatch')
+            candidate=out/'best.pt.tmp';shutil.copyfile(source,candidate);candidate.replace(out/'best.pt')
+        else:(out/'best.pt').unlink(missing_ok=True)
+    def publish():
+        committed=checkpoint(out/'last.pt')
+        if publication_hook:publication_hook('last',committed)
+        reconcile(committed)
+        if publication_hook:publication_hook('artifacts',committed)
+        state.pop('pending_epoch',None)
+        return committed
+    def dev_check():
+        key=str(state['global_step'])
+        if key in state['evaluations']:return
+        result=evaluator(model,store,DEV if cfg.pooled_dev else ('seal04_dev',),codec,cfg)
+        state['evaluations'][key]=result
+        if state['best'] is None or result['cer']<state['best']['cer']:
+            state['best']=dict(step=state['global_step'],cer=result['cer'])
+            # Double buffer: preserve the currently committed best through any crash.
+            slot=1-int(state.get('best_artifact',{}).get('slot',1))
+            path=out/('best-slot-%d.pt'%slot)
+            checkpoint(path)
+            state['best_artifact']=dict(file=path.name,sha256=sha(path),slot=slot)
+            if publication_hook:publication_hook('best_candidate',state)
+        publish()
+        atomic_json(out/('dev-%09d.json'%state['global_step']),result)
+    pending_rng=parent['rng'] if parent and state['cursor'] else None
+    state['loss_guard']=copy.deepcopy(parent.get('loss_guard',{})) if parent else {}
+    def loss_guard(value,step):
+        guard=state['loss_guard']
+        baseline=guard.get('baseline',value)
+        count=guard.get('consecutive',0)+1 if value>max(cfg.explosion_loss_floor,baseline*cfg.explosion_factor) else 0
+        guard.update(baseline=.99*baseline+.01*value if count==0 else baseline,consecutive=count)
+        if cfg.explosion_patience and count>=cfg.explosion_patience:
+            raise MixError('sustained finite loss explosion at update '+str(step))
+    criterion=torch.nn.CTCLoss(blank=0,zero_infinity=True)
+    if resume:
+        reconcile(parent)
+        state.pop('pending_epoch',None)
+        if parent.get('best_artifact'):state['best_artifact']=copy.deepcopy(parent['best_artifact'])
+    else:checkpoint(out/'last.pt')
+    try:
+        while state['global_step']<target or state['cursor']==math.ceil(cfg.epoch_rows/cfg.bs):
+            epoch=state['epoch'];rows,fresh_store,entry=rows_for_epoch(store,cfg,epoch,fresh)
+            draw=draw_digest(rows)
+            if str(epoch) in state['epoch_draws'] and (state['epoch_draws'][str(epoch)]['sha256']!=draw or state['epoch_draws'][str(epoch)].get('fresh')!=entry):
+                raise ValueError('resume data draw mismatch')
+            state['epoch_draws'][str(epoch)]=dict(sha256=draw,rows=len(rows),fresh=entry)
+            ds=DrawDataset(rows,store,epoch=epoch,seed=cfg.seed,real_augment=cfg.real_augment,
+                           bounds=Strengths(**cfg.augmentation),bounded=cfg.bounded_loader,synthetic_store=fresh_store,
+                           bucket_strength=cfg.common_bucket_strength or cfg.real_augment,
+                           source_profiles=cfg.augmentation_mix,calibrated_ranges=cfg.augmentation_ranges or None)
+            batches,sampler=loader(ds,cfg.bs,seed=cfg.data_seed,epoch=epoch,workers=cfg.workers,bounded=cfg.bounded_loader)
+            plan=list(sampler);cursor=state['cursor']
+            if not 0<=cursor<=len(plan):raise ValueError('checkpoint cursor outside epoch')
+            # DataLoader iterator consumes a base seed. On mid-epoch recovery,
+            # build a suffix iterator then restore checkpoint RNG before forward.
+            iterator=torch.utils.data.DataLoader(ds,batch_sampler=BatchSuffix(plan,cursor),collate_fn=collate_strips,
+                num_workers=cfg.workers,**(dict(prefetch_factor=1 if cfg.bounded_loader else 4,persistent_workers=False,timeout=30) if cfg.workers else {}))
+            it=iter(iterator)
+            if pending_rng:restore_rng(pending_rng);pending_rng=None
+            # Complete any eval pending at a just-committed optimizer boundary.
+            if state['global_step'] and cfg.eval_every_steps and state['global_step']%cfg.eval_every_steps==0:dev_check()
+            model.train()
+            for event in batch_updates(model,it,opt,sched,criterion,health,torch.device(cfg.device),
+                    torch.device('cpu'),amp_dtype_for(torch.device(cfg.device)),
+                    start_step=state['global_step'],cursor=cursor,clip=cfg.clip,strict=True,
+                    loss_guard=loss_guard):
+                index=event['number']
+                state['global_step']=event['step'];state['cursor']=index+1
+                ids=[(rows[i]['line_id'],rows[i]['_component'],rows[i]['_pool_index']) for i in plan[index]]
+                state['draw_chain']=hashlib.sha256(bytes.fromhex(state['draw_chain'])+json.dumps(ids,separators=(',',':')).encode()).hexdigest()
+                # Streaming log; never retain batch losses for multi-day runs.
+                record=dict(step=state['global_step'],epoch=epoch,loss=event['loss'],grad_norm=event['grad_norm'],lr=event['lr'],next_lr=event['next_lr'])
+                with (out/'updates.jsonl').open('a') as stream:stream.write(json.dumps(record)+'\n')
+                stopping=stop_requested[0] or (stop_after is not None and state['global_step']>=stop_after)
+                if state['global_step']%cfg.durable_every==0 or stopping:checkpoint(out/'last.pt')
+                if stopping:return 75
+                if cfg.eval_every_steps and state['global_step']%cfg.eval_every_steps==0:dev_check()
+                if state['global_step']>=target:break
+            health.check_abort()
+            del it,iterator,batches,ds
+            if fresh_store:fresh_store.close()
+            if state['cursor']==len(plan):
+                if not cfg.eval_every_steps:dev_check()
+                state['epoch']+=1;state['cursor']=0
+                state['pending_epoch']=epoch
+                publish()
+            del rows,plan
+        dev_check()
+        # Test panels are only accessible at finishing endpoints, never trunk selection.
+        if branch_info:
+            results={name:evaluator(model,store,(name,),codec,cfg) for name in TEST}
+            atomic_json(out/'test-report-only.json',results)
+        final=publish()
+        if branch_info and model_factory is None:
+            from . import ckpt_io
+            meta=ckpt_io.build_meta(arch='compact',head='nfd',codec_version=codec.version,
+                n_classes=codec.n_classes,codec_path=str(codec_path),seed=cfg.seed,
+                epoch=state['epoch']-1,width_mult=cfg.width_mult)
+            ckpt_io.save_safetensors(model.state_dict(),meta,str(out/'finished.safetensors'))
+        atomic_json(out/'data_provenance.json',dict(binding=binding,epoch_draws=state['epoch_draws'],
+            branch=branch_info,global_step=state['global_step'],state_sha256=final['state_sha256']))
+        return 0
+    except (RuntimeError, ValueError) as exc:
+        atomic_json(out/'numerical-or-runtime-stop.json',dict(step=state['global_step']+1,
+            epoch=state['epoch'],cursor=state['cursor'],reason=str(exc),
+            durable_checkpoint_sha256=sha(out/'last.pt') if (out/'last.pt').exists() else None))
+        raise
+    finally:
+        if 'fresh_store' in locals() and fresh_store:fresh_store.close()
+        store.close();signal.signal(signal.SIGTERM,previous)
 
 
 def main(argv=None) -> int:

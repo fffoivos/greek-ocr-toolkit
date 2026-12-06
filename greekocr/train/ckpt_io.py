@@ -98,7 +98,27 @@ def load_model_weights(ckpt_path: str):
             f"{ckpt_path} is not a train.py checkpoint (no 'model' key) — expected a best.pt/last.pt "
             f"wrapper dict or a .safetensors; got a bare state-dict or unexpected object."
         )
-    meta = {k: ck[k] for k in ("arch", "head", "codec_version", "n_classes", "seed", "width_mult") if k in ck}
+    meta = {k: ck[k] for k in ("arch", "head", "codec_version", "n_classes", "seed", "width_mult", "output_stride", "arch_spec") if k in ck}
+    if not meta and isinstance(ck.get("binding"), dict) and isinstance(ck["binding"].get("config"), dict):
+        # M2: Surface bound metadata for T18-eval-weights-v1 / retrain checkpoints cleanly.
+        from greekocr.train.export import APPROVED_CODECS
+        from greekocr.train.model import cfg_arch_and_spec, cfg_output_stride
+        b = ck["binding"]
+        bcfg = b["config"]
+        arch, raw_spec = cfg_arch_and_spec(bcfg)
+        csha = b.get("codec_sha256", "")
+        prof = APPROVED_CODECS.get(csha, {})
+        meta = {
+            "arch": arch,
+            "head": "nfd",
+            "width_mult": bcfg.get("width_mult", 1.0),
+            "output_stride": cfg_output_stride(bcfg),
+            "codec_sha256": csha,
+            "codec_version": prof.get("version", ""),
+            "n_classes": prof.get("n_classes", 0),
+        }
+        if raw_spec is not None:
+            meta["arch_spec"] = raw_spec
     return ck["model"], meta
 
 

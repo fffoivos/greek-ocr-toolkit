@@ -63,8 +63,18 @@ class Recognizer:
         if n_classes != self.codec.n_classes or meta.get("head", "nfd") != "nfd":
             raise ValueError("checkpoint must use this codec's NFD CTC head and class count")
         arch = meta.get("arch", "compact")
-        try:  # arch-registry signature (rec/ A/B lane); returns (model, codec)
-            built = build_model(n_classes=n_classes, arch=arch, width_mult=float(meta.get("width_mult", 1.0)), verbose=False)
+        raw_spec = meta.get("arch_spec")
+        if isinstance(raw_spec, str) and raw_spec:
+            import json as _json
+            raw_spec = _json.loads(raw_spec)
+        try:  # arch-registry signature (rec/ A/B lane + T18 arch_spec); returns (model, codec)
+            built = build_model(
+                n_classes=n_classes,
+                arch=arch,
+                width_mult=float(meta.get("width_mult", 1.0)),
+                arch_spec=raw_spec,
+                verbose=False,
+            )
         except TypeError:  # pre-registry signature
             built = build_model(n_classes=n_classes, verbose=False)
         self.model = built[0] if isinstance(built, tuple) else built
@@ -75,25 +85,19 @@ class Recognizer:
     @torch.no_grad()
     def recognize(self, strips: list[np.ndarray], bs: int = 16) -> list[tuple[str, float]]:
         """strips: list of 48xW float arrays (1=white). Returns (text, conf) per strip, in order."""
+        from greekocr.train.model import model_output_stride
+        output_stride = model_output_stride(self.model)
         order = sorted(range(len(strips)), key=lambda i: strips[i].shape[1])
         results: list[tuple[str, float]] = [("", 0.0)] * len(strips)
         for start in range(0, len(order), bs):
             idxs = order[start : start + bs]
             ws = [strips[i].shape[1] for i in idxs]
-            # WP-A F1 (deterministic own-bucket padding): pad EVERY strip — including the batch-widest —
-            # with a right halo of its OWN background at least DET_PAD_MARGIN px wide (>= the recognizer
-            # conv receptive field). Then each strip's boundary frames see its own background, never the
-            # tensor's implicit conv zero-pad or another strip's width, so the reading is deterministic
-            # regardless of batch composition / wmax. The mask (input_lengths) handles attention; this
-            # halo handles the conv boundary — together they make serving batch-invariant.
             if hasattr(self, 'config'):
-                # Release parity uses the trainer's uint8 crop and collate path,
-                # including integer-rounded own-background padding.
                 from greekocr.train.data import collate_strips
                 samples = [dict(image=np.rint(strips[i]*255).astype(np.uint8),
                                 width=ws[j], label=np.array([], dtype=np.int64),
                                 script_class='inference') for j, i in enumerate(idxs)]
-                collated = collate_strips(samples)
+                collated = collate_strips(samples, output_stride=output_stride)
                 batch = collated['images'].to(self.device)
                 in_lens = collated['input_lengths']
             else:
@@ -103,18 +107,15 @@ class Recognizer:
                     s = strips[i]
                     bg = float(np.median(s[:, -2:]))
                     batch[j, 0, :, : s.shape[1]] = torch.from_numpy(s)
-                    batch[j, 0, :, s.shape[1] :] = bg  # ALWAYS fill the remainder with this strip's own bg
+                    batch[j, 0, :, s.shape[1] :] = bg
                 batch = ((batch - 0.5) / 0.5).to(self.device)
-                in_lens = torch.tensor([math.ceil(w / 4) for w in ws])
-            log_probs = masked_forward(self.model, batch, in_lens)  # [B, T, C] (mask-aware arches)
+                in_lens = torch.tensor([math.ceil(w / output_stride) for w in ws])
+            log_probs = masked_forward(self.model, batch, in_lens)
             probs = log_probs.exp()
             for j, i in enumerate(idxs):
-                t_i = math.ceil(ws[j] / 4)
+                t_i = int(in_lens[j])
                 lp = probs[j, :t_i]
                 ids = lp.argmax(dim=-1).tolist()
-                # greedy_decode_line yields the internal NFD form (codec atoms are NFD codepoints);
-                # WP-A: user-facing serve output is NFC. The NFD/CER/audit path (eval_cer, dump_preds,
-                # grader) is unaffected — it decodes ids directly, not via this serve method.
                 text = unicodedata.normalize("NFC", greedy_decode_line(ids, self.codec))
                 conf = float(lp.max(dim=-1).values.mean())
                 results[i] = (text, conf)

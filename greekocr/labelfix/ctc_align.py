@@ -80,6 +80,7 @@ class Alignment:
     strip_width: int = 0
     confidence: float | None = None
     frame_confidences: list | None = None       # max posterior, including blank, per valid frame
+    output_stride: int = STRIDE                 # strip px per output CTC frame (4 default, 2 for C1)
 
     def span(self, i: int) -> CharSpan:
         return self.spans[i]
@@ -95,7 +96,7 @@ class Alignment:
 
     def to_record(self) -> dict:
         record = dict(prediction=self.prediction, n_frames=self.n_frames, scale=self.scale, strip_width=self.strip_width,
-                    confidence=self.confidence,
+                    confidence=self.confidence, output_stride=int(self.output_stride),
                     spans=[[c.char, c.frame0, c.frame1, round(c.x0, 1), round(c.x1, 1)] for c in self.spans])
         if self.frame_confidences is not None:
             record['frame_confidences'] = list(self.frame_confidences)
@@ -107,7 +108,7 @@ class Alignment:
     @classmethod
     def from_record(cls, r: dict) -> 'Alignment':
         a = cls(r['prediction'], [], r['n_frames'], r['scale'], r['strip_width'], r.get('confidence'),
-                r.get('frame_confidences'))
+                r.get('frame_confidences'), int(r.get('output_stride', STRIDE)))
         a.spans = [CharSpan(ch, i, f0, f1, x0, x1) for i, (ch, f0, f1, x0, x1) in enumerate(r['spans'])]
         import hashlib
         if (r.get('transferred') or a.frame_confidences is not None
@@ -133,6 +134,7 @@ class Alignment:
             alignment_sha256=hashlib.sha256(json.dumps(self.to_record(),sort_keys=True).encode()).hexdigest(),
             text_sha256=hashlib.sha256(nfd(self.prediction).encode()).hexdigest())
         scores = self.frame_confidences
+        stride = int(self.output_stride) if self.output_stride else STRIDE
         if (getattr(self, 'transferred', False) or scores is None or len(scores) != self.n_frames
                 or not self.scale > 0 or not math.isfinite(self.scale)
                 or not all(isinstance(x, (int, float)) and not isinstance(x, bool)
@@ -146,7 +148,7 @@ class Alignment:
                     and all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in window)
                     and 0 <= window[0] < window[1] <= image_width):
                 continue
-            lo, hi = math.floor(window[0] / (STRIDE*self.scale)), math.ceil(window[1] / (STRIDE*self.scale))
+            lo, hi = math.floor(window[0] / (stride*self.scale)), math.ceil(window[1] / (stride*self.scale))
             if not 0 <= lo < hi <= len(scores):continue
             evidence['regions'].append(dict(start=slot['start'], base=slot['base'], window=list(window),
                 image_width=image_width, scored=True, confidence=min(scores[lo:hi]),
@@ -159,7 +161,7 @@ def _is_mark(c: str) -> bool:
     return unicodedata.combining(c) != 0
 
 
-def frames_to_spans(ids: np.ndarray, decode_atom, scale: float) -> list[CharSpan]:
+def frames_to_spans(ids: np.ndarray, decode_atom, scale: float, stride: int = STRIDE) -> list[CharSpan]:
     """Greedy CTC path -> spikes -> spans. `ids` are argmax ids for the valid frames."""
     spikes = []   # (id, t0, t1)
     prev = 0
@@ -175,7 +177,7 @@ def frames_to_spans(ids: np.ndarray, decode_atom, scale: float) -> list[CharSpan
     for k, (v, a, b) in enumerate(spikes):
         left = (spikes[k - 1][2] + a) / 2 if k else max(0.0, a - 1.0)
         right = (b + spikes[k + 1][1]) / 2 if k + 1 < n else b + 1.0
-        spans.append(CharSpan(decode_atom(v), k, a, b, left * STRIDE * scale, right * STRIDE * scale))
+        spans.append(CharSpan(decode_atom(v), k, a, b, left * stride * scale, right * stride * scale))
     return spans
 
 
@@ -208,20 +210,28 @@ def transfer_alignment(text: str, al: Alignment) -> Alignment:
         src = al.spans[owner[i]] if owner[i] is not None and al.spans else None
         spans.append(CharSpan(ch, i, src.frame0 if src else 0, src.frame1 if src else 0,
                               src.x0 if src else 0.0, src.x1 if src else 0.0))
-    out = Alignment(text, spans, al.n_frames, al.scale, al.strip_width, al.confidence)
+    out = Alignment(text, spans, al.n_frames, al.scale, al.strip_width, al.confidence,
+                    output_stride=al.output_stride)
     out.transferred = True
     return out
 
 
 class Recognizer:
-    """Loads a greek-page-ocr checkpoint through the vendored training stack (safe loader)."""
+    """Loads a greek-page-ocr checkpoint through the training stack (safe loader)."""
 
     def __init__(self, ckpt_path: str | Path, codec_path: str | Path = VENDOR_CODEC, device: str = 'cpu',
                  threads: int | None = None):
+        import json
         import torch
-        from greekocr._vendor.train import ckpt_io
-        from greekocr._vendor.train.cer import load_codec
-        from greekocr._vendor.train.model import build_model
+        try:
+            from greekocr.train import ckpt_io
+            from greekocr.train.cer import load_codec
+            from greekocr.train.model import build_model, model_output_stride
+        except ImportError:
+            from greekocr._vendor.train import ckpt_io
+            from greekocr._vendor.train.cer import load_codec
+            from greekocr._vendor.train.model import build_model
+            model_output_stride = lambda m: int(getattr(m, 'output_stride', STRIDE))
         if threads:
             torch.set_num_threads(threads)
         self.torch = torch
@@ -233,9 +243,22 @@ class Recognizer:
             raise ValueError('checkpoint n_classes mismatch')
         self.meta = meta
         self.device = torch.device(device)
-        self.model, _ = build_model(n_classes=self.codec.n_classes, arch=meta.get('arch', 'compact'), verbose=False)
+        raw_spec = meta.get('arch_spec')
+        if isinstance(raw_spec, str) and raw_spec:
+            raw_spec = json.loads(raw_spec)
+        try:
+            self.model, _ = build_model(
+                n_classes=self.codec.n_classes,
+                arch=meta.get('arch', 'compact'),
+                width_mult=float(meta.get('width_mult', 1.0)),
+                arch_spec=raw_spec,
+                verbose=False,
+            )
+        except TypeError:
+            self.model, _ = build_model(n_classes=self.codec.n_classes, arch=meta.get('arch', 'compact'), verbose=False)
         self.model.load_state_dict(sd)
         self.model.to(self.device).eval()
+        self.output_stride = int(model_output_stride(self.model))
         self.ckpt_path = str(ckpt_path)
 
     def _decode_atom(self, v: int) -> str:
@@ -243,7 +266,11 @@ class Recognizer:
 
     def align_batch(self, images: list[Image.Image]) -> list[Alignment]:
         torch = self.torch
-        from greekocr._vendor.train.model import DET_PAD_MARGIN, masked_forward
+        try:
+            from greekocr.train.model import DET_PAD_MARGIN, masked_forward
+        except ImportError:
+            from greekocr._vendor.train.model import DET_PAD_MARGIN, masked_forward
+        stride = int(getattr(self, 'output_stride', STRIDE))
         strips, scales = zip(*(make_strip(im) for im in images))
         widths = [s.shape[1] for s in strips]
         canvas_w = max(widths) + DET_PAD_MARGIN
@@ -253,7 +280,7 @@ class Recognizer:
             canvas[i, :, :w] = s
             canvas[i, :, w:] = int(round(float(np.median(s[:, -2:]))))
         x = torch.from_numpy(((canvas.astype(np.float32) / 255.0) - 0.5) / 0.5).unsqueeze(1).to(self.device)
-        lengths = torch.tensor([-(-w // STRIDE) for w in widths])
+        lengths = torch.tensor([-(-w // stride) for w in widths])
         with torch.no_grad():
             out = masked_forward(self.model, x, lengths)
         lp = out.float().cpu()
@@ -263,10 +290,10 @@ class Recognizer:
         for i in range(len(strips)):
             L = int(lengths[i])
             ids = am[i, :L]
-            spans = frames_to_spans(ids, self._decode_atom, scales[i])
+            spans = frames_to_spans(ids, self._decode_atom, scales[i], stride=stride)
             pred = ''.join(c.char for c in spans)
             results.append(Alignment(pred, spans, L, scales[i], widths[i], float(probs[i, :L].mean()),
-                                     probs[i, :L].tolist()))
+                                     probs[i, :L].tolist(), output_stride=stride))
         return results
 
     def align_paths(self, paths: list[str | Path], bs: int = 16, log=None) -> dict:

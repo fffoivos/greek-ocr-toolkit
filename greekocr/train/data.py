@@ -27,7 +27,6 @@ from collections import Counter
 from typing import Dict, Iterator, List, Optional, Sequence
 
 import numpy as np
-import pyarrow.parquet as pq
 import torch
 from PIL import Image
 from torch.utils.data import Dataset, Sampler
@@ -69,6 +68,8 @@ class StripDataset(Dataset):
         allow_reserved: bool = False,
         keep_classes: Optional[set] = None,
     ) -> None:
+        import pyarrow.parquet as pq
+
         # keep_classes: if set, keep ONLY rows whose script_class is in it (P1 --greek-only filter,
         # prereg_t1 §2: the head-arm pilot trains on the Greek slice greek_mono+greek_poly).
         self.keep_classes = keep_classes
@@ -224,7 +225,7 @@ def _background_level(arr: np.ndarray) -> int:
     return int(round(float(np.median(tail))))
 
 
-def collate_strips(samples: List[Dict]) -> Dict:
+def collate_strips(samples: List[Dict], output_stride: int = STRIDE) -> Dict:
     """Pad right to (batch max width + DET_PAD_MARGIN) with each strip's OWN background; normalize;
     pack CTC targets. WP-A F1: EVERY strip (incl. the batch-widest) gets a >=128px own-background halo
     so its boundary conv frames see its own background, not the tensor edge / another strip's width ->
@@ -242,7 +243,7 @@ def collate_strips(samples: List[Dict]) -> Dict:
         w = s["width"]
         canvas[i, :, :w] = arr
         canvas[i, :, w:] = _background_level(arr)  # ALWAYS fill the remainder with this strip's own bg
-        input_lengths[i] = ceil_div(w, STRIDE)  # pre-pad T (contract §2)
+        input_lengths[i] = ceil_div(w, output_stride)  # pre-pad T (contract §2 / T18 C1 output_stride)
         target_lengths[i] = len(s["label"])
 
     x = canvas.astype(np.float32) / 255.0
@@ -268,27 +269,24 @@ def make_loader(
     num_workers: int = 0,
     pin_memory: bool = False,
     pack_bucket_tails: bool = False,
+    bounded: bool = False,
+    output_stride: int = STRIDE,
 ):
-    """DataLoader + its sampler (call sampler.set_epoch(e) each training epoch).
-
-    REV H.1(3) loader speedup (WP-A F3): num_workers>0 + pin_memory + prefetch + persistent workers
-    are OPT-IN (default 0 = the deterministic in-process path). Order is preserved (the batch_sampler
-    fixes batch order; the DataLoader returns batches in sampler order regardless of worker count) and
-    __getitem__ is RNG-free (strips are pre-rendered at build time), so workers do not perturb
-    reproducibility — safe for the frozen-loader-order eval path. Enable via train.py --workers when
-    the first-pod throughput probe shows a leg is loader-bound (the standing gate)."""
+    """DataLoader + its sampler (call sampler.set_epoch(e) each training epoch)."""
+    from functools import partial
     sampler = WidthBucketBatchSampler(dataset.widths, batch_size, seed=seed, shuffle=shuffle)
     if pack_bucket_tails:
         sampler = PackedWidthBatchSampler(dataset.widths, batch_size, seed=seed, shuffle=shuffle)
+    collate_fn = collate_strips if output_stride == STRIDE else partial(collate_strips, output_stride=output_stride)
     kw = dict(
         batch_sampler=sampler,
-        collate_fn=collate_strips,
+        collate_fn=collate_fn,
         num_workers=num_workers,
         pin_memory=pin_memory,
     )
     if num_workers > 0:  # these DataLoader args are invalid when num_workers == 0
-        kw["persistent_workers"] = True
-        kw["prefetch_factor"] = 4
+        kw["persistent_workers"] = not bounded
+        kw["prefetch_factor"] = 1 if bounded else 4
     loader = torch.utils.data.DataLoader(dataset, **kw)
     return loader, sampler
 

@@ -38,6 +38,7 @@ def evaluate(
     per_script: bool = False,
     arm=None,  # S15e(a): {"head","prec_codec","th"} for arms A/C; None/nfd = single-head greedy
     reference_codec=None,  # optional larger literal reference vocabulary, same metric
+    loss_device=None,  # opt-in same-forward, sample-weighted CTC; no extra RNG/forward
     line_callback=None,  # optional readout observer; exact scorer inputs, loader order
 ) -> dict:
     """Greedy-decode CER over a loader. Returns corpus CER, blank_rate, optional extras.
@@ -45,6 +46,7 @@ def evaluate(
     blank_rate counts only valid timesteps (t < input_length[i]) — padding excluded.
     """
     model.eval()
+    total_loss = 0.0
     total_edits = 0
     total_ref = 0
     n_lines = 0
@@ -66,6 +68,13 @@ def evaluate(
         else:  # arm B (nfd) / arm A (precomposed): one head [B, T, C]
             lp_cpu = out.to("cpu")
             am = lp_cpu.argmax(dim=-1).numpy()
+        if loss_device is not None:
+            if head != 'nfd':raise ValueError('pooled loss requires nfd head')
+            losses=torch.nn.functional.ctc_loss(out.float().to(loss_device).transpose(0,1),
+                batch['targets'].to(loss_device),batch['input_lengths'].to(loss_device),
+                batch['target_lengths'].to(loss_device),blank=0,zero_infinity=True,reduction='none')
+            if not torch.isfinite(losses).all():raise ValueError('nonfinite evaluation loss')
+            total_loss+=float((losses/batch['target_lengths'].to(loss_device).clamp_min(1)).sum())
         in_lens = batch["input_lengths"].numpy()
         for i in range(am.shape[0]):
             L = int(in_lens[i])
@@ -107,6 +116,7 @@ def evaluate(
         "n_lines": n_lines,
         "blank_rate": blank_steps / max(1, valid_steps),
     }
+    if loss_device is not None:out['loss']=total_loss/max(1,n_lines)
     if per_script:
         out["per_script"] = {
             k: {"cer": v[0] / max(1, v[1]), "edits": v[0], "ref_len": v[1], "lines": v[2]}
@@ -128,9 +138,12 @@ def load_checkpoint(ckpt_path: str, codec: Codec, device: torch.device):
         )
     if int(meta.get("n_classes", -1)) != codec.n_classes:
         raise ValueError(f"checkpoint n_classes {meta.get('n_classes')} != codec {codec.n_classes}")
-    # arch is stored in the checkpoint since --arch landed; older checkpoints are compact
+    raw_spec = meta.get("arch_spec")
+    if isinstance(raw_spec, str) and raw_spec:
+        import json as _json
+        raw_spec = _json.loads(raw_spec)
     model, _ = build_model(n_classes=codec.n_classes, arch=meta.get("arch", "compact"), verbose=True,
-                           width_mult=float(meta.get("width_mult", 1.0)))
+                           width_mult=float(meta.get("width_mult", 1.0)), arch_spec=raw_spec)
     model.load_state_dict(sd)
     model.to(device)
     return model, meta
@@ -176,8 +189,9 @@ def main(argv=None) -> int:
         print(f"ERROR: {args.data_dir}: no rows", file=sys.stderr)
         return 2
 
+    from greekocr.train.model import model_output_stride
     model, _ = load_checkpoint(args.ckpt, codec, device)
-    loader, _ = make_loader(ds, batch_size=args.bs, shuffle=False)
+    loader, _ = make_loader(ds, batch_size=args.bs, shuffle=False, output_stride=model_output_stride(model))
     res = evaluate(
         model, loader, codec, device,
         amp_dtype=amp_dtype_for(device), track_worst=10, per_script=True,

@@ -235,6 +235,7 @@ def build_arm(
     prec_codec_path: str = None,
     verbose: bool = True,
     width_mult: float = 1.0,
+    arch_spec=None,
 ) -> nn.Module:
     """Dispatch a recognizer for a P1 head arm.
 
@@ -244,12 +245,19 @@ def build_arm(
 
     Arms A/C fix the encoder to `compact` (P1 varies only the head, 04 §4.4).
     """
-    if width_mult != 1.0 and (head != "nfd" or arch != "compact"):
-        raise ValueError("width_mult requires compact with the NFD CTC head")
+    is_t18 = arch.startswith("t18_") or arch_spec is not None
+    if width_mult != 1.0 and (head != "nfd" or (arch != "compact" and not is_t18)):
+        raise ValueError("width_mult requires compact or t18_* with the NFD CTC head")
     if head == "nfd":
         from greekocr.train.model import build_model
 
-        m, _ = build_model(n_classes=codec.n_classes, arch=arch, verbose=verbose, width_mult=width_mult)
+        m, _ = build_model(
+            n_classes=codec.n_classes,
+            arch=arch,
+            verbose=verbose,
+            width_mult=width_mult,
+            arch_spec=arch_spec,
+        )
         return m
     if arch != "compact":
         raise ValueError(f"arm {head!r} uses the compact encoder only (P1 fixes it); got arch={arch!r}")
